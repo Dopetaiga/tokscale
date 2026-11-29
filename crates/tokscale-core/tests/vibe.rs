@@ -490,7 +490,7 @@ async fn unified_journal_splits_tokens_and_deduplicates_legacy_and_replay() {
         "session_legacy",
         &serde_json::json!({
             "session_id": SESSION_ID,
-            "stats": {"session_prompt_tokens": 1200, "session_completion_tokens": 200,
+            "stats": {"steps": 5, "session_prompt_tokens": 1200, "session_completion_tokens": 200,
                 "session_cached_tokens": 1000}
         })
         .to_string(),
@@ -517,6 +517,7 @@ async fn unified_journal_splits_tokens_and_deduplicates_legacy_and_replay() {
                 .unwrap();
         rows.sort_by_key(|row| row.timestamp);
         assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().map(|row| row.message_count).sum::<i32>(), 5);
         for (index, row) in rows.iter().enumerate() {
             assert_eq!(row.model_id, "codestral-latest");
             assert_eq!(row.timestamp, (date + index as u64 * 86_400_000) as i64);
@@ -532,7 +533,7 @@ async fn unified_journal_splits_tokens_and_deduplicates_legacy_and_replay() {
                 .unwrap()
                 .counts
                 .get(ClientId::Vibe),
-            2
+            5
         );
     }
 }

@@ -521,27 +521,44 @@ pub(crate) fn merge_sessions(
             messages
         })
         .collect();
-    let mut legacy_totals = HashMap::new();
-    for message in &legacy {
-        legacy_totals.insert(message.session_id.clone(), message.tokens.total());
-    }
+    let legacy_sessions: HashMap<_, _> = legacy
+        .iter()
+        .map(|message| {
+            (
+                message.session_id.clone(),
+                (message.tokens.total(), message.message_count),
+            )
+        })
+        .collect();
     let mut selected = BTreeMap::new();
-    for messages in unified {
+    for mut messages in unified {
         let Some(first) = messages.first() else {
             continue;
         };
-        let total = messages
-            .iter()
-            .fold(0_i64, |sum, m| sum.saturating_add(m.tokens.total()));
         let id = first.session_id.clone();
-        // A journal without its snapshot can cover less than the legacy
-        // cumulative row. Keep the more complete source for this ID.
-        if total >= legacy_totals.get(&id).copied().unwrap_or(0)
+        let snapshot_key = format!("vibe:{id}");
+        let mut total = 0_i64;
+        let mut dated = 0_i64;
+        let mut count = 0_i32;
+        for message in &messages {
+            let tokens = message.tokens.total();
+            total = total.saturating_add(tokens);
+            if message.dedup_key.as_deref() != Some(snapshot_key.as_str()) {
+                dated = dated.saturating_add(tokens);
+            }
+            count = count.saturating_add(message.message_count);
+        }
+        let (legacy_total, legacy_count) = legacy_sessions.get(&id).copied().unwrap_or_default();
+        // Prefer the copy with more usage, then the one that can date more of it.
+        let coverage = (total, dated);
+        if total >= legacy_total
             && selected
                 .get(&id)
-                .is_none_or(|(current, _)| total > *current)
+                .is_none_or(|(current, _)| coverage > *current)
         {
-            selected.insert(id, (total, messages));
+            // Preserve any known count not represented by the selected rows.
+            messages[0].message_count += legacy_count.saturating_sub(count).max(0);
+            selected.insert(id, (coverage, messages));
         }
     }
     let mut messages = legacy;
@@ -554,6 +571,77 @@ pub(crate) fn merge_sessions(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn equal_totals_prefer_retained_journal_dates() {
+        let dir = tempdir().unwrap();
+        let snapshot_only = dir.path().join("first/session");
+        let with_journal = dir.path().join("second/session");
+        let created = 1_795_924_800_000_i64;
+        let next_day = created + 86_400_000;
+        for path in [&snapshot_only, &with_journal] {
+            let generation = path.join("generations/0000000000000002");
+            fs::create_dir_all(&generation).unwrap();
+            fs::write(
+                path.join("CURRENT"),
+                r#"{"session_id":"session","generation":"0000000000000002","snapshot_sequence":2}"#,
+            )
+            .unwrap();
+            fs::write(
+                generation.join("projection-state.json"),
+                serde_json::json!({"session_id":"session","snapshot_sequence":2,"snapshot":{
+                    "session":{"createdAt":created,"tokenUsage":{"inputTokens":2400,
+                        "outputTokens":400,"cachedInputTokens":2000,"totalTokens":2800}}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let journal = with_journal.join("journal");
+        fs::create_dir_all(&journal).unwrap();
+        let mut records = String::new();
+        for (sequence, timestamp) in [(1, created), (2, next_day)] {
+            let record = serde_json::json!({"type":"projection_delta","sequence":sequence,
+            "payload":{"delta":[{"op":"set_envelope","state":{"session":{
+                "updatedAt":timestamp,"tokenUsage":{"inputTokens":1200*sequence,
+                    "outputTokens":200*sequence,"cachedInputTokens":1000*sequence,
+                    "totalTokens":1400*sequence}
+            }}}]}});
+            records.push_str(&format!("{record}\n"));
+        }
+        fs::write(journal.join("0000000000000001.jsonl"), records).unwrap();
+
+        let mut legacy = vibe_message(
+            &Value::Null,
+            "session",
+            created,
+            TokenBreakdown {
+                input: 400,
+                output: 400,
+                cache_read: 2000,
+                ..Default::default()
+            },
+        );
+        legacy.message_count = 5;
+        let snapshot_rows = merge_sessions(
+            std::slice::from_ref(&snapshot_only),
+            vec![legacy.clone()],
+            |_, _| {},
+        );
+        assert_eq!(snapshot_rows[0].message_count, 5);
+
+        let rows = merge_sessions(&[snapshot_only, with_journal], vec![legacy], |_, _| {});
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().map(|row| row.message_count).sum::<i32>(), 5);
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.timestamp == next_day)
+                .unwrap()
+                .tokens
+                .total(),
+            1400
+        );
+    }
 
     #[test]
     fn test_parse_vibe_v2_metadata() {
