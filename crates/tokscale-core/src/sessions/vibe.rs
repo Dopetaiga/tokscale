@@ -221,7 +221,7 @@ fn vibe_message(
         "vibe",
         model,
         provider,
-        session_id.to_owned(),
+        session_id,
         timestamp,
         tokens,
         0.0,
