@@ -11,7 +11,9 @@
 //! Legacy Vibe 1.x flat format:
 //!   ~/.vibe/logs/session/session_*.json
 //!
-//! Usage statistics are recorded in `meta.json` (or the top-level `metadata`
+//! Vibe 3.x uses `unified/<id>/CURRENT`, generation snapshots, and a recovery journal.
+//!
+//! Legacy usage statistics are recorded in `meta.json` (or the top-level `metadata`
 //! key in legacy session files) under `stats`:
 //! - `session_prompt_tokens`: overall prompt tokens (includes cached prompt tokens)
 //! - `session_completion_tokens`: completion / output tokens
@@ -27,8 +29,12 @@
 use super::utils::{file_modified_timestamp_ms, parse_timestamp_value};
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::{provider_identity, TokenBreakdown};
+use rayon::prelude::*;
 use serde_json::Value;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
 /// Alias of the model Vibe resolves an unpinned session to when the session
 /// snapshot does not carry a `config.models` table to read it from. Upstream's
@@ -51,13 +57,14 @@ const DEFAULT_MODEL_ALIAS: &str = "mistral-medium-latest";
 /// then the session's own `config.models` table (single-entry for a default
 /// install), then the published default alias.
 fn resolve_model(meta: &Value) -> String {
-    let pinned = meta
-        .pointer("/config/active_model")
-        .and_then(Value::as_str)
-        .or_else(|| meta.get("active_model").and_then(Value::as_str))
-        .or_else(|| meta.get("model").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|model| !model.is_empty());
+    let pinned = [
+        meta.pointer("/config/active_model"),
+        meta.get("active_model"),
+        meta.get("model"),
+        meta.pointer("/config/model_name"),
+    ]
+    .into_iter()
+    .find_map(nonblank);
     if let Some(model) = pinned {
         return model.to_string();
     }
@@ -177,6 +184,31 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
             }
         });
 
+    let mut message = vibe_message(meta, &session_id, timestamp, tokens);
+
+    if let Some(steps) = stats
+        .get("steps")
+        .and_then(Value::as_i64)
+        .filter(|&s| s > 0)
+    {
+        message.message_count = steps.min(i32::MAX as i64) as i32;
+    } else if let Some(total_msgs) = meta
+        .get("total_messages")
+        .and_then(Value::as_i64)
+        .filter(|&m| m > 0)
+    {
+        message.message_count = total_msgs.min(i32::MAX as i64) as i32;
+    }
+
+    vec![message]
+}
+
+fn vibe_message(
+    meta: &Value,
+    session_id: &str,
+    timestamp: i64,
+    tokens: TokenBreakdown,
+) -> UnifiedMessage {
     let model = resolve_model(meta);
     let model = model.as_str();
     let inferred = provider_identity::inferred_provider_from_model(model).unwrap_or("mistral");
@@ -189,7 +221,7 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
         "vibe",
         model,
         provider,
-        session_id,
+        session_id.to_owned(),
         timestamp,
         tokens,
         0.0,
@@ -223,21 +255,299 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
         }
     }
 
-    if let Some(steps) = stats
-        .get("steps")
-        .and_then(Value::as_i64)
-        .filter(|&s| s > 0)
+    message
+}
+
+fn nonblank(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn journal_sequence(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    if path.extension()? != "jsonl" || stem.len() != 16 || !stem.bytes().all(|b| b.is_ascii_digit())
     {
-        message.message_count = steps.min(i32::MAX as i64) as i32;
-    } else if let Some(total_msgs) = meta
-        .get("total_messages")
+        return None;
+    }
+    stem.parse().ok()
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()
+}
+
+fn current_generation(session: &Path, id: &str) -> Option<(u64, String)> {
+    let current = read_json(&session.join("CURRENT"))?;
+    let generation = current.get("generation")?.as_str()?;
+    if generation.len() != 16 || !generation.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sequence = current.get("snapshot_sequence")?.as_u64()?;
+    (current.get("session_id")?.as_str()? == id).then(|| (sequence, generation.to_owned()))
+}
+
+fn projected_usage(public: &Value) -> Option<TokenBreakdown> {
+    let usage = public.get("tokenUsage")?;
+    if usage.is_null() {
+        return Some(TokenBreakdown::default());
+    }
+    let input = usage.get("inputTokens")?.as_i64()?;
+    let output = usage.get("outputTokens")?.as_i64()?;
+    let cache_read = usage
+        .get("cachedInputTokens")
         .and_then(Value::as_i64)
-        .filter(|&m| m > 0)
+        .unwrap_or(0);
+    if !(0..=input).contains(&cache_read)
+        || output < 0
+        || input.checked_add(output)? != usage.get("totalTokens")?.as_i64()?
     {
-        message.message_count = total_msgs.min(i32::MAX as i64) as i32;
+        return None;
+    }
+    Some(TokenBreakdown {
+        input: input - cache_read,
+        output,
+        cache_read,
+        ..Default::default()
+    })
+}
+
+fn usage_delta(total: &TokenBreakdown, prior: &TokenBreakdown) -> Option<TokenBreakdown> {
+    let input = total.input - prior.input;
+    let output = total.output - prior.output;
+    let cache_read = total.cache_read - prior.cache_read;
+    (input >= 0 && output >= 0 && cache_read >= 0).then_some(TokenBreakdown {
+        input,
+        output,
+        cache_read,
+        ..Default::default()
+    })
+}
+
+fn journal_usage(path: &Path) -> impl Iterator<Item = (u64, Option<i64>, TokenBreakdown)> {
+    File::open(path).ok().into_iter().flat_map(|file| {
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        // Vibe treats an unterminated final record as an interrupted append.
+        std::iter::from_fn(move || {
+            line.clear();
+            reader.read_until(b'\n', &mut line).ok()?;
+            (line.last() == Some(&b'\n')).then(|| serde_json::from_slice::<Value>(&line).ok())
+        })
+        .flatten()
+        .filter_map(|record| {
+            let sequence = record.get("sequence")?.as_u64()?;
+            let public = match record.get("type")?.as_str()? {
+                "projection_advanced" => record.pointer("/payload/snapshot/session")?,
+                "projection_delta" | "session_relocated" => record
+                    .pointer("/payload/delta")?
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find(|op| op.get("op").and_then(Value::as_str) == Some("set_envelope"))?
+                    .pointer("/state/session")?,
+                _ => return None,
+            };
+            Some((
+                sequence,
+                public.get("updatedAt").and_then(parse_timestamp_value),
+                projected_usage(public)?,
+            ))
+        })
+    })
+}
+
+fn parse_unified_session(session: &Path) -> Vec<UnifiedMessage> {
+    let Some(id) = session.file_name().and_then(|id| id.to_str()) else {
+        return Vec::new();
+    };
+    read_unified_session(session, id)
+        .or_else(|| read_unified_session(session, id))
+        .unwrap_or_default()
+}
+
+// None signals that Vibe rotated the store while it was being read.
+fn read_unified_session(session: &Path, id: &str) -> Option<Vec<UnifiedMessage>> {
+    let current = current_generation(session, id);
+    let generation = current
+        .as_ref()
+        .map(|(_, generation)| session.join("generations").join(generation));
+    let snapshot =
+        current
+            .as_ref()
+            .zip(generation.as_ref())
+            .and_then(|((sequence, _), directory)| {
+                let snapshot = read_json(&directory.join("projection-state.json"))?;
+                (snapshot.get("session_id")?.as_str()? == id
+                    && snapshot.get("snapshot_sequence")?.as_u64()? == *sequence)
+                    .then_some(snapshot)
+            });
+    let published = snapshot
+        .as_ref()
+        .and(current.as_ref())
+        .map_or(0, |(sequence, _)| *sequence);
+    let public = snapshot
+        .as_ref()
+        .and_then(|value| value.pointer("/snapshot/session"));
+    let meta_path = session.join("meta.json");
+    let mut meta = read_json(&meta_path).unwrap_or_else(|| serde_json::json!({}));
+    if let Some(meta) = meta.as_object_mut() {
+        if let Some(runtime) = generation
+            .as_ref()
+            .and_then(|dir| read_json(&dir.join("runtime-state.json")))
+        {
+            if let Some(metadata) = runtime.get("session_metadata") {
+                if let Some(model) = metadata.get("active_model") {
+                    meta.entry("active_model").or_insert_with(|| model.clone());
+                }
+                if let Some(cwd) = metadata.get("cwd") {
+                    meta.entry("origin_directory")
+                        .or_insert_with(|| cwd.clone());
+                }
+            }
+        }
+        if let Some(title) = public.and_then(|p| p.get("title")) {
+            meta.entry("title").or_insert_with(|| title.clone());
+        }
+    }
+    let started = public
+        .and_then(|p| p.get("createdAt"))
+        .and_then(parse_timestamp_value)
+        .or_else(|| meta.get("start_time").and_then(parse_timestamp_value))
+        .filter(|&time| time > 0);
+    let fallback = || started.unwrap_or_else(|| file_modified_timestamp_ms(session));
+    let snapshot_usage = public.and_then(projected_usage).unwrap_or_default();
+    let mut segments: Vec<_> = fs::read_dir(session.join("journal"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_file()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            Some((journal_sequence(&path)?, path))
+        })
+        .filter(|(start, _)| snapshot.is_none() || *start <= published.saturating_add(1))
+        .collect();
+    segments.sort_unstable();
+
+    let mut messages = Vec::new();
+    let mut dated_covered = TokenBreakdown::default();
+    let mut last_sequence = 0;
+    let mut prior = segments.first().and_then(|(start, _)| {
+        if *start == 1 {
+            return Some(TokenBreakdown::default());
+        }
+        // The preceding generation anchors the first retained journal segment.
+        fs::read_dir(session.join("generations"))
+            .ok()?
+            .flatten()
+            .find_map(|entry| {
+                let previous = read_json(&entry.path().join("projection-state.json"))?;
+                if previous.get("session_id")?.as_str()? != id
+                    || previous
+                        .get("snapshot_sequence")?
+                        .as_u64()?
+                        .checked_add(1)?
+                        != *start
+                {
+                    return None;
+                }
+                projected_usage(previous.pointer("/snapshot/session")?)
+            })
+    });
+
+    for (start, path) in segments {
+        if snapshot.is_some() && start > published {
+            prior = Some(snapshot_usage.clone());
+        }
+        for (sequence, time, total) in journal_usage(&path) {
+            if sequence < start
+                || sequence <= last_sequence
+                || (snapshot.is_some() && start <= published && sequence > published)
+            {
+                continue;
+            }
+            last_sequence = sequence;
+            let delta = prior.as_ref().and_then(|prior| usage_delta(&total, prior));
+            prior = Some(total);
+            let Some(delta) = delta.filter(|tokens| tokens.total() > 0) else {
+                continue;
+            };
+            if snapshot.is_some() && sequence <= published {
+                let mut covered = dated_covered.clone();
+                covered += &delta;
+                if usage_delta(&snapshot_usage, &covered).is_none() {
+                    continue;
+                }
+                dated_covered = covered;
+            }
+            let mut message = vibe_message(&meta, id, time.unwrap_or_else(fallback), delta);
+            message.dedup_key = Some(format!("vibe:{id}:projection:{sequence}"));
+            messages.push(message);
+        }
+    }
+    if let Some(residual) =
+        usage_delta(&snapshot_usage, &dated_covered).filter(|tokens| tokens.total() > 0)
+    {
+        messages.push(vibe_message(&meta, id, fallback(), residual));
     }
 
-    vec![message]
+    // A publisher can rotate the journal while we read it. Avoid returning a
+    // snapshot with a tail from a different publication.
+    if current != current_generation(session, id) {
+        return None;
+    }
+    if messages.is_empty() {
+        // Keep accepting a legacy-style stats file in this location.
+        return Some(parse_vibe_file(&meta_path));
+    }
+    Some(messages)
+}
+
+pub(crate) fn merge_sessions(
+    paths: &[PathBuf],
+    legacy: Vec<UnifiedMessage>,
+    prepare: impl Fn(&Path, &mut [UnifiedMessage]) + Sync,
+) -> Vec<UnifiedMessage> {
+    // Unified usage depends on several independently updated files. Read the
+    // live store on every scan, keeping the existing per-file cache for legacy.
+    let unified: Vec<_> = paths
+        .par_iter()
+        .filter(|path| path.is_dir())
+        .map(|path| {
+            let mut messages = parse_unified_session(path);
+            prepare(path, &mut messages);
+            messages
+        })
+        .collect();
+    let mut legacy_totals = HashMap::new();
+    for message in &legacy {
+        legacy_totals.insert(message.session_id.clone(), message.tokens.total());
+    }
+    let mut selected = BTreeMap::new();
+    for messages in unified {
+        let Some(first) = messages.first() else {
+            continue;
+        };
+        let total = messages
+            .iter()
+            .fold(0_i64, |sum, m| sum.saturating_add(m.tokens.total()));
+        let id = first.session_id.clone();
+        // A journal without its snapshot can cover less than the legacy
+        // cumulative row. Keep the more complete source for this ID.
+        if total >= legacy_totals.get(&id).copied().unwrap_or(0)
+            && selected
+                .get(&id)
+                .is_none_or(|(current, _)| total > *current)
+        {
+            selected.insert(id, (total, messages));
+        }
+    }
+    let mut messages = legacy;
+    messages.retain(|message| !selected.contains_key(&message.session_id));
+    messages.extend(selected.into_values().flat_map(|(_, messages)| messages));
+    messages
 }
 
 #[cfg(test)]
